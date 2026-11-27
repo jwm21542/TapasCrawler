@@ -4,6 +4,8 @@
 
 Live-tested on **2026-11-27 (UTC)** from a Korean IP with plain `requests`, no login and no API key. The collected sample in `samples/tapas_sample.csv` holds **20 real rows** from that run.
 
+The complete research record for **all 16 platforms** that were probed (including the ones that are blocked and why) is in [`docs/ALL_PLATFORMS_TESTED.md`](docs/ALL_PLATFORMS_TESTED.md).
+
 ### What it collects
 
 Tapas hosts many Korean-origin webtoons republished for English readers (e.g. Revenge of the Baskerville Bloodhound), and its comment section is where those readers discuss them.
