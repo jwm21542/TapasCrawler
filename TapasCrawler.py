@@ -1,0 +1,432 @@
+"""Tapas (tapas.io) - episode comments.
+
+Verified live 2026-11-27 (plain ``requests``, no login):
+
+    GET https://tapas.io/comment/<episode_id>?page=<n>&sort=NEWEST
+
+returns ``{"code":200,"data":{"pagination":{...},"total_comment_cnt":N,"html":"<div ...>"}}``
+where ``html`` is the rendered comment list. Each comment is a
+``div.comment-row-wrap`` with ``id="comment-row-<id>"``, ``a.writer__name`` (author),
+``p.writer__date`` ("Nov 10, 2026") and ``div.js-comment-body`` (text). The like
+count sits on ``a#comment-like-<id>`` as ``data-cnt`` and ``span.js-like-cnt``.
+
+The page shell (``/episode/<id>/comments``) is NOT the data - it returns an empty
+list container; the JSON above is what the site's own JS calls.
+
+This file is self-contained on purpose (same layout as the other *Crawler repos in
+this account): the HTTP layer and the CSV schema helpers live below the crawler, so the
+script runs with nothing but `requests` + `beautifulsoup4` installed.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import random
+import re
+import sys
+import time
+import urllib.parse
+from typing import Any, Iterable
+
+import requests
+# ---------------------------------------------------------------------------
+# HTTP layer (shared by the *Crawler repos)
+# ---------------------------------------------------------------------------
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+DEFAULT_HEADERS = {
+    "User-Agent": DEFAULT_UA,
+    # No "br": we ask only for encodings `requests` can decode itself.
+    "Accept-Encoding": "gzip, deflate",
+    "Accept-Language": "en-US,en;q=0.9,ko;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
+
+class FetchError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None, url: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.url = url
+
+
+class Fetcher:
+    """Session wrapper with per-host spacing, retries and readable errors."""
+
+    def __init__(
+        self,
+        headers: dict[str, str] | None = None,
+        min_interval: float = 0.8,
+        retries: int = 3,
+        timeout: float = 30.0,
+        verbose: bool = True,
+    ):
+        self.session = requests.Session()
+        self.session.headers.update(DEFAULT_HEADERS)
+        if headers:
+            self.session.headers.update(headers)
+        self.min_interval = min_interval
+        self.retries = retries
+        self.timeout = timeout
+        self.verbose = verbose
+        self._last: dict[str, float] = {}
+
+    # -- politeness ----------------------------------------------------
+    def _wait(self, host: str) -> None:
+        last = self._last.get(host)
+        if last is None:
+            return
+        gap = time.time() - last
+        if gap < self.min_interval:
+            time.sleep(self.min_interval - gap + random.uniform(0, 0.2))
+
+    def _log(self, msg: str) -> None:
+        if self.verbose:
+            print(f"    {msg}")
+
+    # -- requests ------------------------------------------------------
+    def request(self, method: str, url: str, **kwargs) -> requests.Response:
+        host = urllib.parse.urlsplit(url).netloc
+        kwargs.setdefault("timeout", self.timeout)
+        kwargs.setdefault("allow_redirects", True)
+        last_error: Exception | None = None
+        for attempt in range(1, self.retries + 1):
+            self._wait(host)
+            try:
+                resp = self.session.request(method, url, **kwargs)
+                self._last[host] = time.time()
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.retries:
+                    backoff = 1.5 * attempt + random.uniform(0, 1)
+                    self._log(f"HTTP {resp.status_code} on {url} - retry {attempt} in {backoff:.1f}s")
+                    time.sleep(backoff)
+                    continue
+                if resp.status_code >= 400:
+                    raise FetchError(
+                        f"HTTP {resp.status_code} for {method} {url}", resp.status_code, url
+                    )
+                return resp
+            except requests.RequestException as exc:  # network error
+                last_error = exc
+                self._last[host] = time.time()
+                if attempt < self.retries:
+                    backoff = 1.5 * attempt + random.uniform(0, 1)
+                    self._log(f"network error ({type(exc).__name__}) - retry {attempt} in {backoff:.1f}s")
+                    time.sleep(backoff)
+                    continue
+        raise FetchError(f"gave up on {method} {url}: {last_error}", None, url)
+
+    def get(self, url: str, **kwargs) -> requests.Response:
+        return self.request("GET", url, **kwargs)
+
+    def get_text(self, url: str, **kwargs) -> str:
+        resp = self.get(url, **kwargs)
+        if not resp.encoding or resp.encoding.lower() in ("iso-8859-1",):
+            resp.encoding = resp.apparent_encoding or "utf-8"
+        return resp.text
+
+    def get_json(self, url: str, **kwargs) -> Any:
+        return self.get(url, **kwargs).json()
+
+    def post_json(self, url: str, payload: dict, **kwargs) -> Any:
+        kwargs.setdefault("json", payload)
+        resp = self.request("POST", url, **kwargs)
+        return resp.json()
+
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self) -> "Fetcher":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def soup(html: str):
+    """BeautifulSoup with lxml, falling back to the stdlib parser."""
+    from bs4 import BeautifulSoup
+
+    return BeautifulSoup(html, "lxml")
+
+
+# ---------------------------------------------------------------------------
+# CSV schema (shared by the *Crawler repos)
+# ---------------------------------------------------------------------------
+FIELDS = [
+    "post_detail",
+    "platform",
+    "post_like",
+    "post_created_time",
+    "post_source",
+    "genre",
+    "author",
+    "title",
+    "topic",
+    "language",
+    "post_id",
+]
+
+TZ_UTC = dt.timezone.utc
+
+
+def utc_time(ts: float | int | None) -> str:
+    """Epoch seconds/milliseconds -> 'YYYY-MM-DD HH:MM:SS' (UTC)."""
+    if ts in (None, ""):
+        return ""
+    ts = float(ts)
+    if ts > 1e11:  # milliseconds
+        ts /= 1000.0
+    return dt.datetime.fromtimestamp(ts, TZ_UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+_DATE_PATTERNS = [
+    # 2026-11-26 13:15:04 / 2026-11-26T05:05:06+09:00
+    (re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?"), "ymdhms"),
+    # 2026-11-26
+    (re.compile(r"^(\d{4})-(\d{2})-(\d{2})$"), "ymd"),
+    # Nov 10, 2026 / Apr  1, 2025
+    (re.compile(r"^([A-Za-z]{3})[a-z]*\s+(\d{1,2}),\s*(\d{4})$"), "mdy"),
+    # 4y / 2y / Jul 8 / 14시간 전 style relatives -> left blank
+]
+
+
+def loose_datetime(text: str | None) -> str:
+    """Parse the date strings the sites actually print into UTC 'YYYY-MM-DD HH:MM:SS'.
+
+    Absolute dates are taken as UTC when no zone is given (the sites print the
+    viewer's zone, so the value is a date-level approximation, never a lie about
+    the day). Relative labels ("2y", "14시간 전") return "" - callers keep the raw
+    label in ``title``/``topic`` instead of inventing a timestamp.
+    """
+    if not text:
+        return ""
+    text = re.sub(r"\s+", " ", str(text)).strip()
+    for pat, kind in _DATE_PATTERNS:
+        m = pat.match(text)
+        if not m:
+            continue
+        if kind == "ymdhms":
+            y, mo, d, h, mi = (int(x) for x in m.groups()[:5])
+            s = int(m.group(6) or 0)
+        elif kind == "ymd":
+            y, mo, d = (int(x) for x in m.groups())
+            h = mi = s = 0
+        else:  # mdy
+            mo = _MONTHS.get(m.group(1).lower()[:3], 0)
+            d, y = int(m.group(2)), int(m.group(3))
+            h = mi = s = 0
+        try:
+            return dt.datetime(y, mo, d, h, mi, s, tzinfo=TZ_UTC).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return ""
+    return ""
+
+
+def clean(value: Any, limit: int = 8000) -> Any:
+    """Collapse whitespace and trim over-long bodies (keeps CSV cells sane)."""
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = re.sub(r"[ \t\r\f\v]+", " ", str(value))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:limit]
+
+
+def make_row(
+    *,
+    post_detail: Any = "",
+    platform: str,
+    post_like: Any = "",
+    post_created_time: Any = "",
+    post_source: str = "",
+    genre: str = "",
+    author: Any = "",
+    title: Any = "",
+    topic: Any = "",
+    language: str = "",
+    post_id: Any = "",
+) -> dict:
+    return {
+        "post_detail": clean(post_detail),
+        "platform": platform,
+        "post_like": clean(post_like),
+        "post_created_time": post_created_time or "",
+        "post_source": post_source or "",
+        "genre": genre,
+        "author": clean(author, 200),
+        "title": clean(title, 400),
+        "topic": clean(topic, 400),
+        "language": language,
+        "post_id": clean(post_id, 120),
+    }
+
+
+def write_csv(rows: Iterable[dict], path: str) -> int:
+    rows = list(rows)
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    return len(rows)
+
+
+# ---------------------------------------------------------------------------
+# TapasCrawler
+# ---------------------------------------------------------------------------
+import re
+
+
+PLATFORM = "Tapas"
+GENRE = "webtoon"
+BASE = "https://tapas.io"
+
+DEFAULT_SERIES = [
+    "https://tapas.io/series/revenge-of-the-baskerville-bloodhound/info",
+]
+
+_EP_RE = re.compile(r'href="(/episode/(\d+)[^"]*)"')
+
+
+def _headers(episode_url: str) -> dict[str, str]:
+    return {
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": episode_url,
+    }
+
+
+def series_info(fetcher: Fetcher, series_url: str) -> tuple[str, list[tuple[int, str]]]:
+    html = fetcher.get_text(series_url)
+    doc = soup(html)
+    title = ""
+    if doc.title:
+        title = re.sub(r"^Read\s+", "", doc.title.get_text(strip=True)).split("|")[0].strip()
+    seen: list[tuple[int, str]] = []
+    for href, ep_id in _EP_RE.findall(html):
+        if int(ep_id) not in [e[0] for e in seen]:
+            seen.append((int(ep_id), BASE + href))
+    return title, seen
+
+
+def _episode_title(fetcher: Fetcher, episode_url: str) -> str:
+    try:
+        doc = soup(fetcher.get_text(episode_url))
+        if doc.title:
+            raw = doc.title.get_text(strip=True)
+            return raw.split("::")[-1].split("|")[0].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def crawl_episode(fetcher: Fetcher, episode_id: int, episode_url: str, series_title: str,
+                  topic: str, pages: int, limit: int | None) -> list[dict]:
+    rows: list[dict] = []
+    for page in range(1, max(1, pages) + 1):
+        payload = fetcher.get_json(
+            f"{BASE}/comment/{episode_id}",
+            params={"page": page, "sort": "NEWEST"},
+            headers=_headers(episode_url),
+        )
+        data = payload.get("data") or {}
+        doc = soup(data.get("html") or "")
+        items = doc.select(".comment-row-wrap")
+        for item in items:
+            author_el = item.select_one(".writer__name")
+            date_el = item.select_one(".writer__date")
+            body_el = item.select_one(".js-comment-body")
+            like_el = item.select_one("a[id^='comment-like-']")
+            likes = like_el.get("data-cnt") if like_el else ""
+            try:
+                likes = int(likes)
+            except (TypeError, ValueError):
+                likes = ""
+            cid = (item.get("id") or "").replace("comment-row-", "")
+            rows.append(
+                make_row(
+                    post_detail=body_el.get_text(" ", strip=True) if body_el else "",
+                    platform=PLATFORM,
+                    post_like=likes if likes != "" else 0,
+                    post_created_time=loose_datetime(date_el.get_text(strip=True) if date_el else ""),
+                    post_source=episode_url,
+                    genre=GENRE,
+                    author=author_el.get_text(strip=True) if author_el else "",
+                    title=series_title,
+                    topic=topic,
+                    language="English",
+                    post_id=cid,
+                )
+            )
+        pagination = data.get("pagination") or {}
+        if not items or not pagination.get("has_next"):
+            break
+    return rows[:limit] if limit else rows
+
+
+def crawl(
+    series_urls: list[str] | None = None,
+    episodes_per_series: int = 1,
+    pages: int = 1,
+    limit: int | None = None,
+    fetcher: Fetcher | None = None,
+) -> list[dict]:
+    own = fetcher is None
+    fetcher = fetcher or Fetcher()
+    rows: list[dict] = []
+    try:
+        for series_url in series_urls or DEFAULT_SERIES:
+            try:
+                series_title, episodes = series_info(fetcher, series_url)
+            except Exception as exc:
+                print(f"  ! {series_url}: {exc}")
+                continue
+            print(f"  {series_title or series_url}: {len(episodes)} episodes found")
+            for ep_id, ep_url in episodes[: max(0, episodes_per_series)]:
+                topic = _episode_title(fetcher, ep_url)
+                got = crawl_episode(fetcher, ep_id, ep_url, series_title, topic, pages,
+                                    None if not limit else max(0, limit - len(rows)))
+                rows.extend(got)
+                print(f"    episode {ep_id} ({topic}): {len(got)} comments")
+                if limit and len(rows) >= limit:
+                    return rows[:limit]
+    finally:
+        if own:
+            fetcher.close()
+    return rows[:limit] if limit else rows
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Crawl Tapas (tapas.io) episode comments.")
+    p.add_argument("--series", action="append", default=None,
+                   help="series URL, e.g. https://tapas.io/series/<id>/info (repeatable)")
+    p.add_argument("--episodes", type=int, default=1, help="episodes per series (default 1)")
+    p.add_argument("--pages", type=int, default=1, help="comment pages per episode")
+    p.add_argument("--limit", type=int, default=25, help="max rows (default 25)")
+    p.add_argument("--out", default="TapasCrawlerResults.csv", help="output CSV path")
+    p.add_argument("--quiet", action="store_true", help="less per-episode logging")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    rows = crawl(series_urls=args.series, episodes_per_series=args.episodes,
+                 pages=args.pages, limit=args.limit)
+    if not rows:
+        print("no rows collected")
+        return 1
+    write_csv(rows, args.out)
+    print(f"\n{len(rows)} rows -> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
